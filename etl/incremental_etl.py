@@ -6,6 +6,7 @@ from typing import Optional, Set
 from config import db_conn, run_sql_file, fetch_all
 
 ETL_DIR = os.path.dirname(os.path.abspath(__file__))
+BATCH_SIZE = 2000
 
 
 def _log(msg: str) -> None:
@@ -35,23 +36,18 @@ def _set_watermark(conn, source_table: str, wm: Optional[datetime], rows: int) -
     conn.commit()
 
 
-def _load_incremental(conn, source_table: str, dest_table: str, natural_key: str,
-                      select_sql: str, dest_columns: list):
-    """Extrai da origem conforme o watermark e faz upsert no destino.
+def _exec_batches(cur, sql: str, params_list: list, batch_size: int = BATCH_SIZE) -> None:
+    for i in range(0, len(params_list), batch_size):
+        cur.executemany(sql, params_list[i:i + batch_size])
 
-    `select_sql` deve conter %s DUAS vezes (wm, wm) para a condicao
-    WHERE (%s IS NULL OR ModifiedDate > %s), e retornar exatamente os valores de
-    `dest_columns` na mesma ordem, com ModifiedDate como ULTIMA coluna.
-    Retorna (linhas_processadas, nova_watermark).
-    """
-    cur = conn.cursor()
+
+def _load_incremental(conn, source_table: str, dest_table: str, natural_key: str,
+                      select_sql: str, dest_columns: list, batch_size: int = BATCH_SIZE):
+    """Extrai da origem em lotes (fetchmany) e faz upsert em lotes (executemany)."""
     wm_prev = _get_watermark(conn, source_table)
     mode = ("COMPLETA (primeira execucao)" if wm_prev is None
             else f"INCREMENTAL (ModifiedDate > {wm_prev:%Y-%m-%d %H:%M})")
-    _log(f"{source_table} -> dw.{dest_table}: extracao {mode}")
-
-    _, rows = fetch_all(cur, select_sql, (wm_prev, wm_prev))
-    _log(f"{source_table}: {len(rows)} linhas extraidas")
+    _log(f"{source_table} -> dw.{dest_table}: extracao {mode} (lotes de {batch_size})")
 
     vals = "(" + ", ".join(["%s"] * len(dest_columns)) + ")"
     update_cols = [c for c in dest_columns if c != natural_key]
@@ -60,26 +56,47 @@ def _load_incremental(conn, source_table: str, dest_table: str, natural_key: str
                   f"ON CONFLICT ({natural_key}) DO UPDATE SET {set_clause}")
 
     new_wm = wm_prev
-    for r in rows:
-        cur.execute(upsert_sql, tuple(r[:-1]))
-        mod_date = r[-1]
-        if mod_date is not None and (new_wm is None or mod_date > new_wm):
-            new_wm = mod_date
+    total_rows = 0
 
-    conn.commit()
-    _set_watermark(conn, source_table, new_wm, len(rows))
-    if rows:
-        _log(f"{source_table}: {len(rows)} linhas carregadas; watermark -> {new_wm:%Y-%m-%d %H:%M}")
+    with conn.cursor() as read_cur, conn.cursor() as write_cur:
+        read_cur.execute(select_sql, (wm_prev, wm_prev))
+        while True:
+            chunk = read_cur.fetchmany(batch_size)
+            if not chunk:
+                break
+
+            batch_params = []
+            for r in chunk:
+                batch_params.append(tuple(r[:-1]))
+                mod_date = r[-1]
+                if mod_date is not None and (new_wm is None or mod_date > new_wm):
+                    new_wm = mod_date
+
+            write_cur.executemany(upsert_sql, batch_params)
+            conn.commit()
+            total_rows += len(chunk)
+            _log(f"{source_table}: {total_rows} linhas processadas ate agora...")
+
+    _set_watermark(conn, source_table, new_wm, total_rows)
+    if total_rows:
+        _log(f"{source_table}: {total_rows} linhas carregadas; watermark -> {new_wm:%Y-%m-%d %H:%M}")
     else:
         _log(f"{source_table}: 0 novas linhas (carga incremental sem alteracao)")
-    return len(rows), new_wm
+    return total_rows, new_wm
+
 
 def task_seed_oltp():
     """Cria o esquema OLTP e popula com dados simulados do AdventureWorks."""
     conn = db_conn()
     try:
+        _log("Iniciando oltp_schema.sql...")
         run_sql_file(conn, os.path.join(ETL_DIR, "oltp_schema.sql"))
+        conn.commit()
+        _log("oltp_schema.sql concluido. Iniciando seed_data.sql...")
         run_sql_file(conn, os.path.join(ETL_DIR, "seed_data.sql"))
+        conn.commit()
+        _log("seed_data.sql concluido.")
+
         cur = conn.cursor()
         for t in ("SalesTerritory", "SalesPerson", "Customer", "ProductCategory",
                   "ProductSubcategory", "Product", "SalesOrderHeader", "SalesOrderDetail"):
@@ -88,11 +105,13 @@ def task_seed_oltp():
     finally:
         conn.close()
 
+
 def task_create_dw_schema():
     """Cria o modelo estrela (tables dw) - rebuild limpo."""
     conn = db_conn()
     try:
         run_sql_file(conn, os.path.join(ETL_DIR, "dw_schema.sql"))
+        conn.commit()
         _log("Schema do Data Warehouse criado (star schema).")
     finally:
         conn.close()
@@ -200,14 +219,14 @@ def task_load_dim_date():
         vals = "(" + ", ".join(["%s"] * len(cols)) + ")"
         upsert = (f"INSERT INTO dw.dim_date ({', '.join(cols)}) VALUES {vals} "
                   f"ON CONFLICT (FullDate) DO UPDATE SET UpdateDate = now()")
-        n = 0
-        for r in fetch_all(cur, sql_gen)[1]:
-            cur.execute(upsert, r)
-            n += 1
+
+        all_dates = fetch_all(cur, sql_gen)[1]
+        _exec_batches(cur, upsert, all_dates)
         conn.commit()
-        _log(f"dim_date: {n} datas no calendario (intervalo completo).")
+        _log(f"dim_date: {len(all_dates)} datas no calendario (intervalo completo).")
     finally:
         conn.close()
+
 
 _DIM_SPECS = {
     "customer": dict(
@@ -245,63 +264,58 @@ _DIM_SPECS = {
 
 
 def _ensure_dims(conn, kind: str, natural_ids: Set[int]) -> dict:
-    """Garante que cada chave natural exista na dimensao; retorna {nat_id: surrogate}.
-
-    Registros ausentes (ex.: alteracao tardia da referencia) sao inseridos a
-    partir da origem - fallback de integridade referencial do fato.
-    """
+    """Garante que cada chave natural exista na dimensao; retorna {nat_id: surrogate}."""
     cur = conn.cursor()
     spec = _DIM_SPECS[kind]
     if not natural_ids:
         return {}
-    in_list = ",".join(["%s"] * len(natural_ids))
-    _, rows = fetch_all(
-        cur, f"SELECT {spec['nat']}, {spec['key']} FROM dw.dim_{kind} WHERE {spec['nat']} IN ({in_list})",
-        tuple(sorted(natural_ids)),
-    )
-    mapping = dict(rows)
-    missing = natural_ids - set(mapping)
-    for nid in sorted(missing):
+
+    mapping = {}
+    id_list = sorted(natural_ids)
+    for i in range(0, len(id_list), BATCH_SIZE):
+        sub_ids = id_list[i:i + BATCH_SIZE]
+        in_list = ",".join(["%s"] * len(sub_ids))
+        _, rows = fetch_all(
+            cur,
+            f"SELECT {spec['nat']}, {spec['key']} FROM dw.dim_{kind} WHERE {spec['nat']} IN ({in_list})",
+            tuple(sub_ids),
+        )
+        mapping.update(dict(rows))
+
+    missing = sorted(natural_ids - set(mapping))
+    for nid in missing:
         _, srows = fetch_all(cur, spec["src"], (nid,))
         if not srows:
             _log(f"aviso: {kind} {nid} nao existe na origem; ignorado")
             continue
         cur.execute(spec["ins"], srows[0])
-        conn.commit()
         _, krow = fetch_all(cur, f"SELECT {spec['key']} FROM dw.dim_{kind} WHERE {spec['nat']} = %s", (nid,))
         mapping[nid] = krow[0][0] if krow else None
+
+    if missing:
+        conn.commit()
     return mapping
 
 
 def task_load_fact_sales():
-    """Carga incremental do fato fct_sales_order_detail (upsert por SalesOrderDetailID)."""
+    """Carga incremental do fato fct_sales_order_detail em lotes."""
     conn = db_conn()
     try:
-        cur = conn.cursor()
         wm_prev = _get_watermark(conn, "oltp.SalesOrderDetail")
         mode = ("COMPLETA (primeira execucao)" if wm_prev is None
                 else f"INCREMENTAL (ModifiedDate > {wm_prev:%Y-%m-%d %H:%M})")
-        _log(f"oltp.SalesOrderDetail -> dw.fct_sales_order_detail: extracao {mode}")
+        _log(f"oltp.SalesOrderDetail -> dw.fct_sales_order_detail: extracao {mode} (lotes de {BATCH_SIZE})")
 
-        _, rows = fetch_all(
-            cur,
-            """SELECT d.SalesOrderDetailID, d.SalesOrderID, d.ProductID, h.CustomerID, h.SalesPersonID,
-                     c.TerritoryID AS cust_territory_id, sp.TerritoryID AS sp_territory_id,
-                     h.OrderDate, d.OrderQty, d.UnitPrice, d.LineTotal, d.ModifiedDate
-               FROM oltp.SalesOrderDetail d
-               JOIN oltp.SalesOrderHeader h ON h.SalesOrderID = d.SalesOrderID
-               LEFT JOIN oltp.Customer c    ON c.CustomerID = h.CustomerID
-               LEFT JOIN oltp.SalesPerson sp ON sp.BusinessEntityID = h.SalesPersonID
-               WHERE (%s IS NULL OR d.ModifiedDate > %s)""",
-            (wm_prev, wm_prev),
-        )
-        _log(f"fato: {len(rows)} detalhes extraidos")
-
-        terr_ids = {r[5] for r in rows if r[5]} | {r[6] for r in rows if r[6]}
-        terr_map = _ensure_dims(conn, "territory", terr_ids)
-        cust_map = _ensure_dims(conn, "customer", {r[3] for r in rows if r[3]})
-        sp_map = _ensure_dims(conn, "salesperson", {r[4] for r in rows if r[4]})
-        prod_map = _ensure_dims(conn, "product", set(r[2] for r in rows))
+        select_fact_sql = """
+            SELECT d.SalesOrderDetailID, d.SalesOrderID, d.ProductID, h.CustomerID, h.SalesPersonID,
+                   c.TerritoryID AS cust_territory_id, sp.TerritoryID AS sp_territory_id,
+                   h.OrderDate, d.OrderQty, d.UnitPrice, d.LineTotal, d.ModifiedDate
+            FROM oltp.SalesOrderDetail d
+            JOIN oltp.SalesOrderHeader h ON h.SalesOrderID = d.SalesOrderID
+            LEFT JOIN oltp.Customer c    ON c.CustomerID = h.CustomerID
+            LEFT JOIN oltp.SalesPerson sp ON sp.BusinessEntityID = h.SalesPersonID
+            WHERE (%s IS NULL OR d.ModifiedDate > %s)
+        """
 
         vals = "(" + ", ".join(["%s"] * 10) + ")"
         upsert = (
@@ -314,42 +328,68 @@ def task_load_fact_sales():
             "  ProductKey=EXCLUDED.ProductKey, SalesPersonKey=EXCLUDED.SalesPersonKey,"
             "  TerritoryKey=EXCLUDED.TerritoryKey, OrderQty=EXCLUDED.OrderQty,"
             "  UnitPrice=EXCLUDED.UnitPrice, LineTotal=EXCLUDED.LineTotal,"
-            "  IsValid=TRUE, UpdateDate=now()")
+            "  IsValid=TRUE, UpdateDate=now()"
+        )
 
         new_wm = wm_prev
-        n = skipped = 0
-        for (detail_id, order_id, prod_id, cust_id, sp_id, terr_cust_id, terr_sp_id,
-             order_date, qty, price, total, mod) in rows:
-            cust_key = cust_map.get(cust_id)
-            sp_key = sp_map.get(sp_id)
-            prod_key = prod_map.get(prod_id)
-            terr_key = (terr_map.get(terr_cust_id) if terr_cust_id else None) \
-                       or (terr_map.get(terr_sp_id) if terr_sp_id else None)
-            if None in (cust_key, sp_key, prod_key, terr_key):
-                skipped += 1
-                continue
-            date_key = int(order_date.strftime("%Y%m%d"))
-            cur.execute(upsert, (date_key, cust_key, prod_key, sp_key, terr_key,
-                                 detail_id, order_id, qty, price, total))
-            n += 1
-            if mod is not None and (new_wm is None or mod > new_wm):
-                new_wm = mod
+        n = skipped = total_extracted = 0
 
-        conn.commit()
+        with conn.cursor() as read_cur, conn.cursor() as write_cur:
+            read_cur.execute(select_fact_sql, (wm_prev, wm_prev))
+            while True:
+                chunk = read_cur.fetchmany(BATCH_SIZE)
+                if not chunk:
+                    break
+
+                total_extracted += len(chunk)
+                terr_ids = {r[5] for r in chunk if r[5]} | {r[6] for r in chunk if r[6]}
+                terr_map = _ensure_dims(conn, "territory", terr_ids)
+                cust_map = _ensure_dims(conn, "customer", {r[3] for r in chunk if r[3]})
+                sp_map = _ensure_dims(conn, "salesperson", {r[4] for r in chunk if r[4]})
+                prod_map = _ensure_dims(conn, "product", {r[2] for r in chunk})
+
+                batch_params = []
+                for (detail_id, order_id, prod_id, cust_id, sp_id, terr_cust_id, terr_sp_id,
+                     order_date, qty, price, total, mod) in chunk:
+                    cust_key = cust_map.get(cust_id)
+                    sp_key = sp_map.get(sp_id)
+                    prod_key = prod_map.get(prod_id)
+                    terr_key = (terr_map.get(terr_cust_id) if terr_cust_id else None) \
+                               or (terr_map.get(terr_sp_id) if terr_sp_id else None)
+                    if None in (cust_key, sp_key, prod_key, terr_key):
+                        skipped += 1
+                        continue
+
+                    date_key = int(order_date.strftime("%Y%m%d"))
+                    batch_params.append((
+                        date_key, cust_key, prod_key, sp_key, terr_key,
+                        detail_id, order_id, qty, price, total
+                    ))
+                    if mod is not None and (new_wm is None or mod > new_wm):
+                        new_wm = mod
+
+                if batch_params:
+                    write_cur.executemany(upsert, batch_params)
+                    conn.commit()
+                    n += len(batch_params)
+
+                _log(f"fato: {n} linhas carregadas ({total_extracted} extraidas ate agora)...")
+
         _set_watermark(conn, "oltp.SalesOrderDetail", new_wm, n)
         if skipped:
             _log(f"fato: {skipped} detalhes ignorados (dimensao ausente)")
-        if rows:
+        if total_extracted:
             _log(f"fato: {n} linhas carregadas; watermark -> {new_wm:%Y-%m-%d %H:%M}")
         else:
             _log("fato: 0 novas linhas (carga incremental sem alteracao)")
     finally:
         conn.close()
 
+
 _KPI_VIEWS = ("v_kpi_sales_by_month", "v_kpi_top_products", "v_kpi_territory_performance",
-             "v_kpi_salesperson_performance", "v_kpi_customer_value", "v_kpi_profit_by_category",
-             "v_kpi_monthly_orders", "v_kpi_weekday_pattern", "v_kpi_discount_impact",
-             "v_kpi_repurchase_rate")
+              "v_kpi_salesperson_performance", "v_kpi_customer_value", "v_kpi_profit_by_category",
+              "v_kpi_monthly_orders", "v_kpi_weekday_pattern", "v_kpi_discount_impact",
+              "v_kpi_repurchase_rate")
 
 
 def task_refresh_kpis():
@@ -357,6 +397,7 @@ def task_refresh_kpis():
     conn = db_conn()
     try:
         run_sql_file(conn, os.path.join(ETL_DIR, "kpis.sql"))
+        conn.commit()
         cur = conn.cursor()
         for v in _KPI_VIEWS:
             _, rows = fetch_all(cur, f"SELECT count(*) FROM dw.{v}")
@@ -364,13 +405,9 @@ def task_refresh_kpis():
     finally:
         conn.close()
 
-def task_simulate_new_sales():
-    """Simula a chegada de NOVOS pedidos/vendas no sistema OLTP de origem.
 
-    Insere 2 novos clientes, 3 novos produtos e 5 novos pedidos (com itens) com
-    ModifiedDate = agora. Na execucao seguinte da DAG-03, somente essas linhas
-    serao extraidas - evidencia pratica do funcionamento incremental.
-    """
+def task_simulate_new_sales():
+    """Simula a chegada de NOVOS pedidos/vendas no sistema OLTP de origem."""
     conn = db_conn()
     try:
         cur = conn.cursor()
@@ -404,7 +441,7 @@ def task_simulate_new_sales():
 
         base_order = 60000
         sp_id, = fetch_all(cur,
-                          "SELECT BusinessEntityID FROM oltp.SalesPerson ORDER BY BusinessEntityID LIMIT 1")[1][0]
+                           "SELECT BusinessEntityID FROM oltp.SalesPerson ORDER BY BusinessEntityID LIMIT 1")[1][0]
         n_new_orders = 0
         for k in range(5):
             oid = base_order + k
@@ -434,6 +471,7 @@ def task_simulate_new_sales():
              f"{n_new_orders} novos pedidos simulados (ModifiedDate={now_ts:%Y-%m-%d %H:%M}).")
     finally:
         conn.close()
+
 
 def task_report_watermarks():
     """Imprime o estado dos watermarks e contagens do DW."""
